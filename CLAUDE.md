@@ -268,7 +268,7 @@ need a deadline too. Workers Logs are on (`[observability]` in
 
 `wrangler.toml` → `[vars]`: `NWS_USER_AGENT`, `PROVIDER` (`fireworks` |
 `meta`) + `MODEL` (must be a model that provider serves; currently
-`accounts/fireworks/routers/glm-5p3-fast`), `DEFAULT_LAT`/`_LON`/`_OFFICE`/
+`accounts/fireworks/models/ember-1`), `DEFAULT_LAT`/`_LON`/`_OFFICE`/
 `_LOCATION_NAME`, optional `REASONING_EFFORT` / `MAX_TOKENS` / `SUMMARY_MODEL` /
 `SUMMARY_EFFORT` (home-screen discussion, default `high`).
 `GET /api/health` reports the live provider, model, and whether its key is set.
@@ -296,8 +296,8 @@ default TTS voice (Rachel, `eleven_flash_v2_5` @ `mp3_22050_32`).
   with the `TOOLS` schema. History is kept in one canonical
   Chat-Completions shape; `callLLM` translates at the wire and always hands
   back a Chat-Completions-shaped response:
-  - **fireworks** (`buildChatBody`): native Chat Completions. GLM's
-    interleaved thinking needs the round's `reasoning_content` replayed on the
+  - **fireworks** (`buildChatBody`): native Chat Completions. Interleaved
+    thinking (Ember-1/Kimi and GLM alike) needs the round's `reasoning_content` replayed on the
     assistant message within a turn; `x-session-affinity` pins the prompt cache.
   - **meta** (`buildResponsesBody` / `chatMessagesToResponsesInput` /
     `responsesToChatCompletion`, ported from ha-mcp-gateway's
@@ -332,13 +332,21 @@ scripted SSE stream (tool call round, then content).
 
 ## LLM / model notes
 
-- The **app's** chat and summary inference both run on **GLM 5.3 Fast** on
-  Fireworks (`accounts/fireworks/routers/glm-5p3-fast`) — the same model as
-  GLM 5.3 in Fireworks' Fast serving tier (docs: "100+ tokens per second";
-  ~200 observed), chosen for latency after Muse Spark felt laggy. Fast
-  pricing per 1M tokens (Fireworks pricing page, 2026-09-29): $2.10 input /
-  $0.39 cached / $6.60 output, vs $1.40 / $0.26 / $4.40 for standard GLM 5.3.
-  Chat reasons at `"low"` per round (`REASONING_EFFORT` overrides). No
+- The **app's** chat and summary inference both run on **Ember-1** on
+  Fireworks (`accounts/fireworks/models/ember-1`). It is a Fireworks Research
+  model built on Kimi K3, tuned to reach K3's quality with shorter reasoning.
+  It was chosen over GLM 5.3 Fast (2026-12) for better reading between the
+  lines on questions like "will these storms strengthen?".
+  - It is a **time-limited research preview**: if Fireworks retires it, chat
+    and the discussion fail at the provider (the discussion then falls back to
+    its deterministic summary).
+  - Pricing per 1M tokens (Fireworks pricing page, 2026-12):
+    - Ember-1: $3.00 input / $0.30 cached / $15.00 output.
+    - GLM 5.3 Fast: $2.10 / $0.39 / $6.60.
+  - It has no Fast tier, so it is slower than GLM Fast's ~200 tokens/s.
+  - The rollback is `MODEL = "accounts/fireworks/routers/glm-5p3-fast"`. To
+    keep Ember for chat only, set `SUMMARY_MODEL` to GLM 5.3 Fast instead.
+  - Chat reasons at `"low"` per round (`REASONING_EFFORT` overrides). No
   `temperature`/`top_p` is sent on either provider — Fireworks applies the
   model's own published defaults.
 - **Home-screen discussion** (`/api/summary` → `handleSummary`): not a recap
@@ -364,8 +372,12 @@ scripted SSE stream (tool call round, then content).
   Bump the cache key version whenever the prompt changes. Edge-cached per
   location per hour (`wx-summary.internal/v6`); the client keeps the last
   model discussion in localStorage and shows it dimmed on open while the new
-  one generates. `maxTokens` 10k keeps high-effort generation under
-  Cloudflare's 100 s no-response cutoff.
+  one generates. The call is buffered, so it must finish inside
+  `LLM_BUFFERED_MS` (95 s, under Cloudflare's 100 s no-response cutoff).
+  `maxTokens` 10k kept that safe at GLM Fast speeds, but Ember-1 is slower:
+  a long high-effort generation can run past it. The discussion then falls
+  back to the deterministic summary. If that keeps happening, set
+  `SUMMARY_MODEL` to GLM 5.3 Fast or `SUMMARY_EFFORT` to `medium`.
 - **Muse Spark 1.3** (`PROVIDER = "meta"`, `MODEL =
   "muse-spark-1.3-contributor"`) stays fully wired as the rollback; chat
   defaults to `"minimal"` there. The contributor tier is far cheaper but Meta
