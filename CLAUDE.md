@@ -84,6 +84,19 @@ inside `INDEX_HTML`.
 - NWS requires a real **User-Agent** (`env.NWS_USER_AGENT`).
 - `forecast` day/night periods alternate; pair a daytime period (high) with the
   following night (low). A leading night (evening load) is a low-only "Tonight" row.
+- **SPC outlook layers** (`day{N}otlk_{cat,torn,wind,hail,prob}.lyr.geojson`)
+  are sampled at the point by `findHighestRiskAtPoint` / `spcLayersAtPoint`:
+  - Probability areas are labelled as fractions (`"0.30"` = 30%); older
+    outlooks used `"30"`. Both are handled. Before 2026-12 the app printed
+    "0.30%".
+  - The intensity overlay rides in the same layer: conditional intensity
+    groups `CIG1`–`CIG3` now, hatched `SIGN` areas (or a `#` label) before.
+    It's reported as `conditional_intensity` / `significant`.
+  - **A layer whose fetch failed is `unavailable`, never "none".** Categorical
+    gets `rank: null`, which keeps the dashboard tile hidden and every
+    `rank >= n` check false. The chat tool adds `unavailable_layers`, and the
+    discussion packet lists them under UNAVAILABLE. An outage once read to
+    the model as "no risk" on a Slight-risk day.
 
 ## The dashboard
 

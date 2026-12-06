@@ -1243,21 +1243,70 @@ async function fetchSPCLayer(url, ua) {
   }
 }
 __name(fetchSPCLayer, "fetchSPCLayer");
+// Highest categorical or probability area containing the point. Probability
+// layers label areas as fractions ("0.30" = 30%; older outlooks used "30"),
+// so a fraction is converted to a percent. The intensity overlay rides in the
+// same layer: conditional intensity groups ("CIG1"-"CIG3") in current
+// outlooks, hatched "SIGN" areas (or a "#" label) in older ones.
 function findHighestRiskAtPoint(geojson, pt) {
   if (!geojson?.features?.length) return null;
-  let best = null;
+  let best = null, hatched = false, cig = 0;
   for (const f of geojson.features) {
     if (!pointInGeometry(pt, f.geometry)) continue;
-    const raw = String(f.properties?.LABEL ?? f.properties?.label ?? "");
+    const raw = String(f.properties?.LABEL ?? f.properties?.label ?? "").trim();
+    const g = /^CIG(\d)$/i.exec(raw);
+    if (g) {
+      cig = Math.max(cig, Number(g[1]));
+      continue;
+    }
+    if (raw.toUpperCase() === "SIGN") {
+      hatched = true;
+      continue;
+    }
     const sig = /#/.test(raw) || f.properties?.SIG === 1 || f.properties?.sig === 1;
     const label = raw.replace("#", "");
-    const rank = CAT_RANK[label] ?? parseFloat(label);
-    if (Number.isNaN(rank)) continue;
-    if (!best || rank > best.rank) best = { label, rank, sig };
+    let rank = CAT_RANK[label];
+    if (rank == null) {
+      const v = parseFloat(label);
+      if (Number.isNaN(v)) continue;
+      rank = v > 0 && v < 1 ? Math.round(v * 100) : v;
+    }
+    if (!best || rank > best.rank) best = { label: CAT_RANK[label] ? label : String(rank), rank, sig };
+  }
+  if (best) {
+    best.sig = best.sig || hatched;
+    if (cig) best.cig = `CIG${cig}`;
   }
   return best;
 }
 __name(findHighestRiskAtPoint, "findHighestRiskAtPoint");
+// SPC layers sampled at a point, from [key, geojson|null] pairs (null = the
+// fetch failed). A failed layer is marked unavailable, never "none" or null:
+// an outage and a point outside every polygon must not read the same — the
+// discussion once wrote "SPC shows no risk category here" on a Slight-risk
+// day because the fetch had failed. Categorical: rank null (not 0) keeps the
+// dashboard tile hidden and every `rank >= n` check false.
+function spcLayersAtPoint(entries, pt) {
+  const atPoint = {};
+  const unavailable = [];
+  for (const [k, gj] of entries) {
+    if (!gj) {
+      unavailable.push(k);
+      atPoint[k] = k === "categorical" ? { label: "unavailable", rank: null, unavailable: true } : k === "probabilistic" ? { label: "n/a", unavailable: true } : { probability: "n/a", unavailable: true };
+      continue;
+    }
+    const hit = findHighestRiskAtPoint(gj, pt);
+    if (k === "categorical") {
+      atPoint.categorical = hit ? { label: hit.label, rank: hit.rank } : { label: "none", rank: 0 };
+    } else if (k === "probabilistic") {
+      atPoint.probabilistic = hit ? { label: `${hit.label}%`, significant: hit.sig, ...hit.cig ? { conditional_intensity: hit.cig } : {} } : null;
+    } else {
+      atPoint[k] = hit ? { probability: `${hit.label}%`, significant: hit.sig, ...hit.cig ? { conditional_intensity: hit.cig } : {} } : null;
+    }
+  }
+  return { atPoint, unavailable };
+}
+__name(spcLayersAtPoint, "spcLayersAtPoint");
 async function spcOutlookText(day, ua) {
   const urls = [
     `https://www.spc.noaa.gov/products/outlook/day${day}otlk.txt`,
@@ -1284,17 +1333,7 @@ async function getSPCConvectiveOutlook(day, lat, lon, ua) {
   const entries = await Promise.all(
     Object.entries(layerUrls).map(async ([k, url]) => [k, await fetchSPCLayer(url, ua)])
   );
-  const atPoint = {};
-  for (const [k, gj] of entries) {
-    const hit = gj ? findHighestRiskAtPoint(gj, pt) : null;
-    if (k === "categorical") {
-      atPoint.categorical = hit ? { label: hit.label, rank: hit.rank } : { label: "none", rank: 0 };
-    } else if (k === "probabilistic") {
-      atPoint.probabilistic = hit ? { label: `${hit.label}%`, significant: hit.sig } : null;
-    } else {
-      atPoint[k] = hit ? { probability: `${hit.label}%`, significant: hit.sig } : null;
-    }
-  }
+  const { atPoint, unavailable } = spcLayersAtPoint(entries, pt);
   let valid = null;
   let issue = null;
   let expire = null;
@@ -1315,6 +1354,10 @@ async function getSPCConvectiveOutlook(day, lat, lon, ua) {
     valid,
     expires: expire,
     atPoint,
+    ...unavailable.length ? {
+      unavailable_layers: unavailable,
+      unavailable_note: "These SPC outlook layers could not be fetched (outage or timeout), so the risk at the point is unknown for them, not none. Say so rather than reporting no risk; the outlook text below may still describe the area."
+    } : {},
     discussion: text ?? "(SPC text not retrieved)"
   }, null, 2);
 }
@@ -8753,16 +8796,7 @@ async function spcDay1AtPoint(lat, lon, ua) {
   const entries = await Promise.all(
     Object.entries(layerUrls).map(async ([k, url]) => [k, await fetchSPCLayer(url, ua)])
   );
-  const atPoint = {};
-  for (const [k, gj] of entries) {
-    const hit = gj ? findHighestRiskAtPoint(gj, pt) : null;
-    if (k === "categorical") {
-      atPoint.categorical = hit ? { label: hit.label, rank: hit.rank } : { label: "none", rank: 0 };
-    } else {
-      atPoint[k] = hit ? { probability: `${hit.label}%`, significant: hit.sig } : null;
-    }
-  }
-  return atPoint;
+  return spcLayersAtPoint(entries, pt).atPoint;
 }
 __name(spcDay1AtPoint, "spcDay1AtPoint");
 function briefPeriod(p) {
@@ -8968,6 +9002,12 @@ async function gatherDiscussionInputs(lat, lon, env2) {
       return null;
     }
   };
+  // An SPC outlook can come back with its text but some polygon layers lost;
+  // those read "unavailable" in the section, and are listed here as well.
+  for (const d of [1, 2, 3]) {
+    const lost = parse(raw[`spc${d}`])?.unavailable_layers;
+    if (Array.isArray(lost) && lost.length) unavailable.push(`SPC Day ${d} outlook map (${lost.join(", ")})`);
+  }
   const fc = parse(raw.forecast);
   if (!fc || !Array.isArray(fc.periods) || !fc.periods.length) return { fc: null };
   const tzInfo = localTimeInfo(fc.timeZone);
@@ -9404,7 +9444,7 @@ Tool selection (call in parallel where independent):
 
 Style:
 - Use real meteorological terminology: CAPE/MUCAPE/MLCAPE, 0\u20131 km / 0\u20136 km bulk shear, SRH, STP, SCP, EML, dryline, warm sector, LLJ, LCL/LFC, hodograph curvature, etc. But every parameter value you state must come from a tool result or an official product (get_storm_environment, an SPC MD, an AFD) and name its source and valid time \u2014 "HRRR 18Z at KBHM, 21Z: MLCAPE 1180 J/kg, ESRH 310 m\u00b2/s\u00b2". Never estimate, round up or infer a number that no tool returned; if you have none, describe the setup qualitatively and say so.
-- Quote SPC category codes explicitly (TSTM, MRGL, SLGT, ENH, MDT, HIGH) and quote tornado/wind/hail probability percentages with hatched (significant) status when present.
+- Quote SPC category codes explicitly (TSTM, MRGL, SLGT, ENH, MDT, HIGH) and quote tornado/wind/hail probability percentages with their conditional intensity group (CIG1–CIG3) or hatched (significant) status when present. An SPC layer marked unavailable means the fetch failed: say the outlook couldn't be retrieved, never that there is no risk.
 - For AQI, state both the number and the category (e.g., "AQI 112 \u2014 Unhealthy for Sensitive Groups, PM2.5").
 - For current obs, state temperature, dewpoint, wind, and pressure as a one-line headline; only expand when asked.
 - When summarizing an AFD, preserve forecaster reasoning and explicit uncertainty/confidence statements \u2014 don't strip the nuance.
