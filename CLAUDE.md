@@ -236,9 +236,15 @@ block just above `TOOLS`. Neither feeds the dashboard or the discussion packet.
   - IEM lags the radar by about 7–9 min. The output states the scan times.
 
 The system prompt routes intensity and setup questions to these tools. It has
-an **Intensity** method: trend first, then the environment the cell is moving
-into at its ETA, then mode and interference, then a verdict with signals and
-a "what would change my mind". It also has a provenance rule: every parameter
+an **Intensity** method:
+1. Trend first.
+2. The environment the cell is moving into, at its ETA.
+3. Mode and interference.
+4. An arrival rule: times come only from a cell's closest approach, a
+   warning's motion, or the hourly forecast/AFD, never from when model
+   parameters peak. An earlier run on Ember-1 invented "the line behind them"
+   arriving at the HRRR STP peak.
+5. A verdict with its signals and a "what would change my mind". It also has a provenance rule: every parameter
 value must come from a tool or product, with source and valid time, and never
 be estimated. Keep both when editing the prompt.
 
@@ -343,7 +349,9 @@ scripted SSE stream (tool call round, then content).
   - Pricing per 1M tokens (Fireworks pricing page, 2026-12):
     - Ember-1: $3.00 input / $0.30 cached / $15.00 output.
     - GLM 5.3 Fast: $2.10 / $0.39 / $6.60.
-  - It has no Fast tier, so it is slower than GLM Fast's ~200 tokens/s.
+  - It has no Fast tier. In practice, each round's first token arrived in
+    about 1 s, and its short reasoning keeps whole turns quick (see the
+    discussion timing below).
   - The rollback is `MODEL = "accounts/fireworks/routers/glm-5p3-fast"`. To
     keep Ember for chat only, set `SUMMARY_MODEL` to GLM 5.3 Fast instead.
   - Chat reasons at `"low"` per round (`REASONING_EFFORT` overrides). No
@@ -374,10 +382,12 @@ scripted SSE stream (tool call round, then content).
   model discussion in localStorage and shows it dimmed on open while the new
   one generates. The call is buffered, so it must finish inside
   `LLM_BUFFERED_MS` (95 s, under Cloudflare's 100 s no-response cutoff).
-  `maxTokens` 10k kept that safe at GLM Fast speeds, but Ember-1 is slower:
-  a long high-effort generation can run past it. The discussion then falls
-  back to the deterministic summary. If that keeps happening, set
-  `SUMMARY_MODEL` to GLM 5.3 Fast or `SUMMARY_EFFORT` to `medium`.
+  `maxTokens` 10k kept that safe at GLM Fast speeds. Ember-1 has no Fast
+  tier, but its short reasoning finished a high-effort discussion in 15 s on
+  a live severe day (2026-12-06), and a chat turn with 5–6 tools took
+  18–24 s. If the discussion ever starts falling back to the deterministic
+  summary, set `SUMMARY_MODEL` to GLM 5.3 Fast or `SUMMARY_EFFORT` to
+  `medium`.
 - **Muse Spark 1.3** (`PROVIDER = "meta"`, `MODEL =
   "muse-spark-1.3-contributor"`) stays fully wired as the rollback; chat
   defaults to `"minimal"` there. The contributor tier is far cheaper but Meta
