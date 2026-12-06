@@ -1243,21 +1243,70 @@ async function fetchSPCLayer(url, ua) {
   }
 }
 __name(fetchSPCLayer, "fetchSPCLayer");
+// Highest categorical or probability area containing the point. Probability
+// layers label areas as fractions ("0.30" = 30%; older outlooks used "30"),
+// so a fraction is converted to a percent. The intensity overlay rides in the
+// same layer: conditional intensity groups ("CIG1"-"CIG3") in current
+// outlooks, hatched "SIGN" areas (or a "#" label) in older ones.
 function findHighestRiskAtPoint(geojson, pt) {
   if (!geojson?.features?.length) return null;
-  let best = null;
+  let best = null, hatched = false, cig = 0;
   for (const f of geojson.features) {
     if (!pointInGeometry(pt, f.geometry)) continue;
-    const raw = String(f.properties?.LABEL ?? f.properties?.label ?? "");
+    const raw = String(f.properties?.LABEL ?? f.properties?.label ?? "").trim();
+    const g = /^CIG(\d)$/i.exec(raw);
+    if (g) {
+      cig = Math.max(cig, Number(g[1]));
+      continue;
+    }
+    if (raw.toUpperCase() === "SIGN") {
+      hatched = true;
+      continue;
+    }
     const sig = /#/.test(raw) || f.properties?.SIG === 1 || f.properties?.sig === 1;
     const label = raw.replace("#", "");
-    const rank = CAT_RANK[label] ?? parseFloat(label);
-    if (Number.isNaN(rank)) continue;
-    if (!best || rank > best.rank) best = { label, rank, sig };
+    let rank = CAT_RANK[label];
+    if (rank == null) {
+      const v = parseFloat(label);
+      if (Number.isNaN(v)) continue;
+      rank = v > 0 && v < 1 ? Math.round(v * 100) : v;
+    }
+    if (!best || rank > best.rank) best = { label: CAT_RANK[label] ? label : String(rank), rank, sig };
+  }
+  if (best) {
+    best.sig = best.sig || hatched;
+    if (cig) best.cig = `CIG${cig}`;
   }
   return best;
 }
 __name(findHighestRiskAtPoint, "findHighestRiskAtPoint");
+// SPC layers sampled at a point, from [key, geojson|null] pairs (null = the
+// fetch failed). A failed layer is marked unavailable, never "none" or null:
+// an outage and a point outside every polygon must not read the same — the
+// discussion once wrote "SPC shows no risk category here" on a Slight-risk
+// day because the fetch had failed. Categorical: rank null (not 0) keeps the
+// dashboard tile hidden and every `rank >= n` check false.
+function spcLayersAtPoint(entries, pt) {
+  const atPoint = {};
+  const unavailable = [];
+  for (const [k, gj] of entries) {
+    if (!gj) {
+      unavailable.push(k);
+      atPoint[k] = k === "categorical" ? { label: "unavailable", rank: null, unavailable: true } : k === "probabilistic" ? { label: "n/a", unavailable: true } : { probability: "n/a", unavailable: true };
+      continue;
+    }
+    const hit = findHighestRiskAtPoint(gj, pt);
+    if (k === "categorical") {
+      atPoint.categorical = hit ? { label: hit.label, rank: hit.rank } : { label: "none", rank: 0 };
+    } else if (k === "probabilistic") {
+      atPoint.probabilistic = hit ? { label: `${hit.label}%`, significant: hit.sig, ...hit.cig ? { conditional_intensity: hit.cig } : {} } : null;
+    } else {
+      atPoint[k] = hit ? { probability: `${hit.label}%`, significant: hit.sig, ...hit.cig ? { conditional_intensity: hit.cig } : {} } : null;
+    }
+  }
+  return { atPoint, unavailable };
+}
+__name(spcLayersAtPoint, "spcLayersAtPoint");
 async function spcOutlookText(day, ua) {
   const urls = [
     `https://www.spc.noaa.gov/products/outlook/day${day}otlk.txt`,
@@ -1284,17 +1333,7 @@ async function getSPCConvectiveOutlook(day, lat, lon, ua) {
   const entries = await Promise.all(
     Object.entries(layerUrls).map(async ([k, url]) => [k, await fetchSPCLayer(url, ua)])
   );
-  const atPoint = {};
-  for (const [k, gj] of entries) {
-    const hit = gj ? findHighestRiskAtPoint(gj, pt) : null;
-    if (k === "categorical") {
-      atPoint.categorical = hit ? { label: hit.label, rank: hit.rank } : { label: "none", rank: 0 };
-    } else if (k === "probabilistic") {
-      atPoint.probabilistic = hit ? { label: `${hit.label}%`, significant: hit.sig } : null;
-    } else {
-      atPoint[k] = hit ? { probability: `${hit.label}%`, significant: hit.sig } : null;
-    }
-  }
+  const { atPoint, unavailable } = spcLayersAtPoint(entries, pt);
   let valid = null;
   let issue = null;
   let expire = null;
@@ -1315,6 +1354,10 @@ async function getSPCConvectiveOutlook(day, lat, lon, ua) {
     valid,
     expires: expire,
     atPoint,
+    ...unavailable.length ? {
+      unavailable_layers: unavailable,
+      unavailable_note: "These SPC outlook layers could not be fetched (outage or timeout), so the risk at the point is unknown for them, not none. Say so rather than reporting no risk; the outlook text below may still describe the area."
+    } : {},
     discussion: text ?? "(SPC text not retrieved)"
   }, null, 2);
 }
@@ -2694,6 +2737,951 @@ async function getAstronomy(lat, lon, ua) {
 __name(getAstronomy, "getAstronomy");
 
 // src/tools.ts
+// src/storm.ts
+// Near-storm environment and storm-cell trends: the two things a "will these
+// storms strengthen?" question turns on, which the NWS/SPC text products only
+// describe secondhand.
+//
+// Environment: HRRR (RAP/NAM/GFS on request) BUFKIT soundings for the nearest
+// BUFKIT site, via IEM's /api/1/nws/bufkit.json (native model levels, hourly).
+// Every parameter below is computed here from those levels with the SPC/
+// SHARPpy definitions — parcels with the virtual-temperature correction,
+// pseudo-adiabatic ascent, the effective inflow layer (CAPE >= 100 J/kg, CIN
+// >= -250 J/kg), Bunkers motion — so the chat model quotes numbers instead of
+// inventing them. IEM's service 422s on any query parameter it doesn't
+// document: send only lat/lon/model/fall.
+//
+// Cells: the radar's own storm-attribute table (SCIT cell id + HDA hail + MDA
+// mesocyclone + TVS) for the point's WSR-88D over the last ~45 min, from IEM's
+// archive CSV, grouped into tracks. DRCT is the direction a cell moves FROM
+// (checked against tracked displacement), SKNT knots, RANGE km, TOP and the
+// max-dBZ height kft. Scan-to-scan VIL jitters by 5-10 kg/m2, so trends
+// compare two-scan means ~15 min apart, never single scans. Nearby SVR/TOR
+// warnings come from api.weather.gov with their tag history (each update's
+// `references`), so an escalating hail/wind/tornado tag is visible.
+
+// ---- Thermodynamics. Pressure hPa, temperature degC unless named K. ----
+var TH_RD = 287.04, TH_CP = 1005.7, TH_LV = 2501e3, TH_EPS = 0.622, TH_KAPPA = TH_RD / TH_CP, TH_G = 9.80665;
+function satVapHpa(tc) {
+  return 6.112 * Math.exp(17.67 * tc / (tc + 243.5));
+}
+__name(satVapHpa, "satVapHpa");
+function mixRatio(p, tdc) {
+  const e = satVapHpa(tdc);
+  return TH_EPS * e / Math.max(p - e, 1e-3);
+}
+__name(mixRatio, "mixRatio");
+function virtTempK(tk, w) {
+  return tk * (1 + w / TH_EPS) / (1 + w);
+}
+__name(virtTempK, "virtTempK");
+function dewFromMixRatio(p, w) {
+  const e = w * p / (TH_EPS + w);
+  const l = Math.log(Math.max(e, 1e-6) / 6.112);
+  return 243.5 * l / (17.67 - l);
+}
+__name(dewFromMixRatio, "dewFromMixRatio");
+// Bolton (1980) LCL temperature and pressure.
+function lclOf(p, tc, tdc) {
+  const tk = tc + 273.15, tdk = Math.min(tdc, tc) + 273.15;
+  const tl = 1 / (1 / (tdk - 56) + Math.log(tk / tdk) / 800) + 56;
+  return { tk: tl, p: p * Math.pow(tl / tk, 1 / TH_KAPPA) };
+}
+__name(lclOf, "lclOf");
+// Bolton (1980) eq. 43 equivalent potential temperature, K.
+function thetaE(p, tc, tdc) {
+  const tk = tc + 273.15, w = mixRatio(p, tdc), l = lclOf(p, tc, tdc);
+  return tk * Math.pow(1e3 / p, 0.2854 * (1 - 0.28 * w)) * Math.exp((3376 / l.tk - 2.54) * w * (1 + 0.81 * w));
+}
+__name(thetaE, "thetaE");
+// Pseudo-adiabatic dT/dp (K per hPa), MetPy's moist_lapse form.
+function moistDTdp(p, tk) {
+  const ws = mixRatio(p, tk - 273.15);
+  return (TH_RD * tk + TH_LV * ws) / (TH_CP + TH_LV * TH_LV * ws * TH_EPS / (TH_RD * tk * tk)) / p;
+}
+__name(moistDTdp, "moistDTdp");
+function moistAdiabat(p0, tk, p1) {
+  const n = Math.max(1, Math.ceil(Math.abs(p1 - p0) / 5)), h = (p1 - p0) / n;
+  let p = p0, t = tk;
+  for (let i = 0; i < n; i++) {
+    const k1 = moistDTdp(p, t);
+    t += moistDTdp(p + h / 2, t + k1 * h / 2) * h;
+    p += h;
+  }
+  return t;
+}
+__name(moistAdiabat, "moistAdiabat");
+function wetBulbC(p, tc, tdc) {
+  const l = lclOf(p, tc, tdc);
+  return moistAdiabat(l.p, l.tk, p) - 273.15;
+}
+__name(wetBulbC, "wetBulbC");
+
+// ---- Sounding ----
+var SND_TOP_HPA = 100;
+function numOrNull(v) {
+  return v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v);
+}
+__name(numOrNull, "numOrNull");
+// One BUFKIT profile -> levels (surface first, p descending; z m AGL; u/v m/s)
+// plus a fine grid (<= 10 hPa spacing up to 100 hPa) that every parcel is
+// lifted along, so no parcel interpolates the environment on its own.
+function soundingFromBufkit(prof) {
+  const P = prof.parameters || {};
+  const elev = numOrNull(P.SELV) ?? 0;
+  const lv = [];
+  for (const l of prof.levels || []) {
+    const p = numOrNull(l.PRES), t = numOrNull(l.TMPC), z = numOrNull(l.HGHT);
+    if (p == null || t == null || z == null) continue;
+    const td = numOrNull(l.DWPC), sk = numOrNull(l.SKNT), dr = numOrNull(l.DRCT);
+    const ms = sk == null || dr == null ? null : sk * 0.514444;
+    lv.push({
+      p,
+      t,
+      td: td == null ? null : Math.min(td, t),
+      tw: numOrNull(l.TMWC),
+      z: z - elev,
+      u: ms == null ? null : -ms * Math.sin(dr * Math.PI / 180),
+      v: ms == null ? null : -ms * Math.cos(dr * Math.PI / 180)
+    });
+  }
+  lv.sort((a, b) => b.p - a.p);
+  const ps = numOrNull(P.PRES), t2 = numOrNull(P.T2MS), td2 = numOrNull(P.TD2M);
+  if (lv.length && ps != null && t2 != null && td2 != null && ps > lv[0].p) {
+    const u10 = numOrNull(P.UWND), v10 = numOrNull(P.VWND);
+    lv.unshift({ p: ps, t: t2, td: Math.min(td2, t2), tw: null, z: 0, u: u10 ?? lv[0].u, v: v10 ?? lv[0].v });
+  }
+  if (lv.length < 10 || lv[0].td == null) return null;
+  const G = { p: [], t: [], td: [], z: [], tv: [], lev: [] };
+  const push = (p, a, b, f, isLev) => {
+    const lerp = (x, y) => x == null || y == null ? x ?? y : x + f * (y - x);
+    const t = lerp(a.t, b.t), td = lerp(a.td, b.td), z = lerp(a.z, b.z);
+    G.p.push(p);
+    G.t.push(t);
+    G.td.push(td);
+    G.z.push(z);
+    G.tv.push(virtTempK(t + 273.15, td == null ? 0 : mixRatio(p, td)));
+    G.lev.push(isLev);
+  };
+  for (let i = 0; i < lv.length - 1 && lv[i].p > SND_TOP_HPA; i++) {
+    const a = lv[i], b = lv[i + 1];
+    const pb = Math.max(b.p, SND_TOP_HPA);
+    const n = Math.max(1, Math.ceil((a.p - pb) / 10));
+    const lastIv = b.p <= SND_TOP_HPA || i === lv.length - 2;
+    for (let k = 0; k < n + (lastIv ? 1 : 0); k++) {
+      const p = a.p - (a.p - pb) * k / n;
+      push(p, a, b, Math.log(a.p / p) / Math.log(a.p / b.p), k === 0 || k === n && pb === b.p);
+    }
+  }
+  const K = { z: [], u: [], v: [] };
+  for (const l of lv) {
+    if (l.u == null || l.z > 12e3) continue;
+    if (K.z.length && l.z <= K.z[K.z.length - 1]) continue;
+    K.z.push(l.z);
+    K.u.push(l.u);
+    K.v.push(l.v);
+  }
+  return { lv, G, K, elev };
+}
+__name(soundingFromBufkit, "soundingFromBufkit");
+// Grid value at pressure p (log-p interpolation); key in t/td/z/tv.
+function gridAtP(G, key, p) {
+  const P = G.p;
+  if (p > P[0] || p < P[P.length - 1]) return null;
+  for (let i = 1; i < P.length; i++) {
+    if (p >= P[i]) {
+      const f = Math.log(P[i - 1] / p) / Math.log(P[i - 1] / P[i]);
+      return G[key][i - 1] + f * (G[key][i] - G[key][i - 1]);
+    }
+  }
+  return null;
+}
+__name(gridAtP, "gridAtP");
+// Grid value at height z m AGL (linear in z).
+function gridAtZ(G, key, z) {
+  const Z = G.z;
+  if (z <= Z[0]) return G[key][0];
+  for (let i = 1; i < Z.length; i++) {
+    if (z <= Z[i]) {
+      const f = (z - Z[i - 1]) / (Z[i] - Z[i - 1] || 1);
+      return G[key][i - 1] + f * (G[key][i] - G[key][i - 1]);
+    }
+  }
+  return null;
+}
+__name(gridAtZ, "gridAtZ");
+function pAtZ(G, z) {
+  const Z = G.z;
+  if (z <= Z[0]) return G.p[0];
+  for (let i = 1; i < Z.length; i++) {
+    if (z <= Z[i]) {
+      const f = (z - Z[i - 1]) / (Z[i] - Z[i - 1] || 1);
+      return Math.exp(Math.log(G.p[i - 1]) + f * (Math.log(G.p[i]) - Math.log(G.p[i - 1])));
+    }
+  }
+  return null;
+}
+__name(pAtZ, "pAtZ");
+// Lift a parcel from grid index k0 with starting T/Td (defaults to the
+// environment there). CAPE is the LFC->EL integral (negative pockets
+// included), CIN the negative area below the LFC, SHARPpy-style.
+function liftParcel(G, k0, tc, tdc) {
+  const p0 = G.p[k0];
+  const t0 = tc ?? G.t[k0], td0 = Math.min(tdc ?? G.td[k0], t0);
+  const w0 = mixRatio(p0, td0), lcl = lclOf(p0, t0, td0);
+  const n = G.p.length;
+  const B = new Array(n).fill(0);
+  let tm = null, pm = null;
+  for (let i = k0; i < n; i++) {
+    const p = G.p[i];
+    let tvp;
+    if (p >= lcl.p) {
+      tvp = virtTempK((t0 + 273.15) * Math.pow(p / p0, TH_KAPPA), w0);
+    } else {
+      tm = moistAdiabat(pm ?? lcl.p, tm ?? lcl.tk, p);
+      pm = p;
+      tvp = virtTempK(tm, mixRatio(p, tm - 273.15));
+    }
+    B[i] = tvp - G.tv[i];
+  }
+  const L = (p) => Math.log(p);
+  // LFC: first node at/above the LCL with positive buoyancy. If the node
+  // below it is buoyant too (only possible below the LCL), the LFC is the LCL.
+  let pLfc = null;
+  for (let i = k0; i < n; i++) {
+    if (G.p[i] > lcl.p || B[i] <= 0) continue;
+    const j = i - 1;
+    if (j < k0 || B[j] > 0) pLfc = lcl.p;
+    else {
+      const f = B[j] / (B[j] - B[i]);
+      pLfc = Math.min(lcl.p, Math.exp(L(G.p[j]) + f * (L(G.p[i]) - L(G.p[j]))));
+    }
+    break;
+  }
+  const zAt = (p) => gridAtP(G, "z", p);
+  const out = { lclP: lcl.p, lclZ: zAt(lcl.p), lfcP: null, lfcZ: null, elP: null, elZ: null, cape: 0, cin: null, cape3: 0 };
+  if (pLfc == null) return out;
+  let pEl = G.p[n - 1];
+  for (let i = n - 1; i > k0; i--) {
+    if (B[i] > 0) {
+      if (i < n - 1) {
+        const f = B[i] / (B[i] - B[i + 1]);
+        pEl = Math.exp(L(G.p[i]) + f * (L(G.p[i + 1]) - L(G.p[i])));
+      }
+      break;
+    }
+  }
+  if (pEl >= pLfc) return out;
+  // Buoyancy integral over pHi..pLo (J/kg): "net", or only the "neg"/"pos"
+  // parts, splitting segments at zero crossings.
+  const area = (pHi, pLo, mode) => {
+    let s = 0;
+    for (let i = k0; i < n - 1; i++) {
+      const a = Math.min(G.p[i], pHi), b = Math.max(G.p[i + 1], pLo);
+      if (a <= b) continue;
+      const fa = Math.log(G.p[i] / a) / Math.log(G.p[i] / G.p[i + 1]);
+      const fb = Math.log(G.p[i] / b) / Math.log(G.p[i] / G.p[i + 1]);
+      const ba = B[i] + fa * (B[i + 1] - B[i]), bb = B[i] + fb * (B[i + 1] - B[i]);
+      const dl = Math.log(a / b);
+      if (mode === "net") {
+        s += (ba + bb) / 2 * dl;
+        continue;
+      }
+      // Keep only the part of the segment where sign*B > 0.
+      const sg = mode === "pos" ? 1 : -1, qa = sg * ba, qb = sg * bb;
+      if (qa >= 0 && qb >= 0) s += sg * (qa + qb) / 2 * dl;
+      else if (qa > 0 || qb > 0) {
+        const hi = Math.max(qa, qb), lo = Math.min(qa, qb);
+        s += sg * hi / 2 * dl * (hi / (hi - lo));
+      }
+    }
+    return TH_RD * s;
+  };
+  out.lfcP = pLfc;
+  out.lfcZ = zAt(pLfc);
+  out.elP = pEl;
+  out.elZ = zAt(pEl);
+  out.cape = Math.max(0, area(pLfc, pEl, "net"));
+  out.cin = Math.min(0, area(p0, pLfc, "neg"));
+  const p3 = pAtZ(G, 3e3);
+  if (p3 != null && p3 < pLfc) out.cape3 = area(pLfc, Math.max(p3, pEl), "pos");
+  return out;
+}
+__name(liftParcel, "liftParcel");
+
+// ---- Kinematics (z m AGL, u/v m/s) ----
+function windAtZ(K, z) {
+  const Z = K.z;
+  if (!Z.length) return null;
+  if (z <= Z[0]) return [K.u[0], K.v[0]];
+  for (let i = 1; i < Z.length; i++) {
+    if (z <= Z[i]) {
+      const f = (z - Z[i - 1]) / (Z[i] - Z[i - 1]);
+      return [K.u[i - 1] + f * (K.u[i] - K.u[i - 1]), K.v[i - 1] + f * (K.v[i] - K.v[i - 1])];
+    }
+  }
+  return null;
+}
+__name(windAtZ, "windAtZ");
+function meanWindZ(K, z1, z2) {
+  let su = 0, sv = 0, n = 0;
+  for (let z = z1; z <= z2 + 1e-6; z += 100) {
+    const w = windAtZ(K, z);
+    if (!w) continue;
+    su += w[0];
+    sv += w[1];
+    n++;
+  }
+  return n ? [su / n, sv / n] : null;
+}
+__name(meanWindZ, "meanWindZ");
+function bulkShearKt(K, z1, z2) {
+  const a = windAtZ(K, z1), b = windAtZ(K, z2);
+  return a && b ? Math.hypot(b[0] - a[0], b[1] - a[1]) / 0.514444 : null;
+}
+__name(bulkShearKt, "bulkShearKt");
+// Bunkers et al. (2000): 0-6 km mean wind +/- 7.5 m/s normal to the
+// 0-0.5 km -> 5.5-6 km mean-wind shear vector.
+function bunkersMotion(K) {
+  const m = meanWindZ(K, 0, 6e3), lo = meanWindZ(K, 0, 500), hi = meanWindZ(K, 5500, 6e3);
+  if (!m || !lo || !hi) return null;
+  const su = hi[0] - lo[0], sv = hi[1] - lo[1], mag = Math.hypot(su, sv) || 1;
+  return { rm: [m[0] + 7.5 * sv / mag, m[1] - 7.5 * su / mag], lm: [m[0] - 7.5 * sv / mag, m[1] + 7.5 * su / mag], mean: m };
+}
+__name(bunkersMotion, "bunkersMotion");
+// Storm-relative helicity (m2/s2) over z1..z2 for storm motion c, sampled
+// every 100 m; positive for a clockwise-turning storm-relative hodograph.
+function srhZ(K, z1, z2, c) {
+  let s = 0, prev = windAtZ(K, z1);
+  if (!prev || !c) return null;
+  for (let z = z1 + 100; z < z2 + 100 - 1e-6; z += 100) {
+    const w = windAtZ(K, Math.min(z, z2));
+    if (!w) return null;
+    s += (w[0] - c[0]) * (prev[1] - c[1]) - (prev[0] - c[0]) * (w[1] - c[1]);
+    prev = w;
+  }
+  return s;
+}
+__name(srhZ, "srhZ");
+function motionStr(uv) {
+  if (!uv) return null;
+  const kt = Math.hypot(uv[0], uv[1]) / 0.514444;
+  const from = (Math.atan2(-uv[0], -uv[1]) * 180 / Math.PI + 360) % 360;
+  return `${String(Math.round(from / 5) * 5 % 360).padStart(3, "0")}/${Math.round(kt)} kt`;
+}
+__name(motionStr, "motionStr");
+
+// Every parameter for one profile. Fixed-layer heights are AGL.
+function soundingParams(S) {
+  const { G, K, lv } = S;
+  const p0 = G.p[0], n = G.p.length;
+  const sb = liftParcel(G, 0);
+  // 100 hPa mixed layer: pressure-weighted mean theta and mixing ratio.
+  let th = 0, ww = 0, wt = 0;
+  for (let i = 0; i < n - 1 && G.p[i] > p0 - 100; i++) {
+    const pb = Math.max(G.p[i + 1], p0 - 100), dp = G.p[i] - pb;
+    const pm = (G.p[i] + pb) / 2, tm = gridAtP(G, "t", pm), tdm = gridAtP(G, "td", pm);
+    th += (tm + 273.15) * Math.pow(1e3 / pm, TH_KAPPA) * dp;
+    ww += mixRatio(pm, tdm) * dp;
+    wt += dp;
+  }
+  const ml = liftParcel(G, 0, th / wt * Math.pow(p0 / 1e3, TH_KAPPA) - 273.15, dewFromMixRatio(p0, ww / wt));
+  // Most unstable: max theta-e in the lowest 300 hPa.
+  let kmu = 0, temax = -Infinity;
+  for (let i = 0; i < n && G.p[i] >= p0 - 300; i++) {
+    if (G.td[i] == null) continue;
+    const te = thetaE(G.p[i], G.t[i], G.td[i]);
+    if (te > temax) {
+      temax = te;
+      kmu = i;
+    }
+  }
+  const mu = liftParcel(G, kmu);
+  // Effective inflow layer (Thompson et al. 2007) over the model levels.
+  let effBot = null, effTop = null;
+  if (mu.cape >= 100) {
+    for (let i = 0; i < n && G.p[i] >= p0 - 300; i++) {
+      if (!G.lev[i] || G.td[i] == null) continue;
+      const pc = i === 0 ? sb : liftParcel(G, i);
+      const ok = pc.cape >= 100 && pc.cin != null && pc.cin >= -250;
+      if (ok && effBot == null) effBot = i;
+      if (ok) effTop = i;
+      else if (effBot != null) break;
+    }
+  }
+  const bk = bunkersMotion(K);
+  const rm = bk?.rm || null;
+  const zb = effBot != null ? G.z[effBot] : null, zt = effTop != null ? G.z[effTop] : null;
+  const esrh = zb != null && rm ? srhZ(K, zb, Math.max(zt, zb + 100), rm) : null;
+  const ebwdKt = zb != null && mu.elZ != null ? bulkShearKt(K, zb, zb + (mu.elZ - zb) / 2) : null;
+  const shr1 = bulkShearKt(K, 0, 1e3), shr3 = bulkShearKt(K, 0, 3e3), shr6 = bulkShearKt(K, 0, 6e3);
+  const srh05 = rm ? srhZ(K, 0, 500, rm) : null, srh1 = rm ? srhZ(K, 0, 1e3, rm) : null, srh3 = rm ? srhZ(K, 0, 3e3, rm) : null;
+  // Lapse rates, degC/km.
+  const t7 = gridAtP(G, "t", 700), t5 = gridAtP(G, "t", 500), z7 = gridAtP(G, "z", 700), z5 = gridAtP(G, "z", 500);
+  const lr75 = t7 != null && t5 != null ? (t7 - t5) / ((z5 - z7) / 1e3) : null;
+  const t3k = gridAtZ(G, "t", 3e3);
+  const lr03 = t3k != null ? (G.t[0] - t3k) / 3 : null;
+  // Precipitable water (surface to 300 hPa), mm.
+  let pw = 0;
+  for (let i = 0; i < n - 1 && G.p[i] > 300; i++) {
+    const a = G.td[i] == null ? 0 : mixRatio(G.p[i], G.td[i]), b = G.td[i + 1] == null ? 0 : mixRatio(G.p[i + 1], G.td[i + 1]);
+    pw += (a + b) / 2 * (G.p[i] - Math.max(G.p[i + 1], 300)) * 100 / TH_G;
+  }
+  // Freezing and wet-bulb-zero heights (first 0 degC crossing going up), m AGL.
+  const zeroZ = (val) => {
+    const v0 = val(0);
+    if (v0 != null && v0 <= 0) return 0;
+    for (let i = 1; i < lv.length; i++) {
+      const a = val(i - 1), b = val(i);
+      if (a == null || b == null) continue;
+      if (a > 0 && b <= 0) return lv[i - 1].z + a / (a - b) * (lv[i].z - lv[i - 1].z);
+    }
+    return null;
+  };
+  const tw = (i) => lv[i].tw ?? (lv[i].td == null ? null : wetBulbC(lv[i].p, lv[i].t, lv[i].td));
+  const frz = zeroZ((i) => lv[i].t), wbz = zeroZ(tw);
+  // DCAPE: lowest-theta-e air in the lowest 400 hPa, brought down
+  // moist-adiabatically from its wet-bulb temperature to the surface.
+  let kd = -1, temin = Infinity;
+  for (let i = 0; i < n && G.p[i] >= p0 - 400; i++) {
+    if (G.td[i] == null) continue;
+    const te = thetaE(G.p[i], G.t[i], G.td[i]);
+    if (te < temin) {
+      temin = te;
+      kd = i;
+    }
+  }
+  let dcape = kd === 0 ? 0 : null;
+  if (kd > 0) {
+    let tp = wetBulbC(G.p[kd], G.t[kd], G.td[kd]) + 273.15, s = 0;
+    let prevDef = G.t[kd] + 273.15 - tp;
+    for (let i = kd - 1; i >= 0; i--) {
+      tp = moistAdiabat(G.p[i + 1], tp, G.p[i]);
+      const def = G.t[i] + 273.15 - tp;
+      s += (prevDef + def) / 2 * Math.log(G.p[i] / G.p[i + 1]);
+      prevDef = def;
+    }
+    dcape = Math.max(0, TH_RD * s);
+  }
+  // Composites (SPC definitions).
+  const ebwdMs = ebwdKt == null ? null : ebwdKt * 0.514444;
+  let stp = 0;
+  if (effBot === 0 && esrh != null && ebwdMs != null) {
+    const shrT = ebwdMs < 12.5 ? 0 : Math.min(ebwdMs, 30) / 20;
+    const lclT = ml.lclZ < 1e3 ? 1 : ml.lclZ > 2e3 ? 0 : (2e3 - ml.lclZ) / 1e3;
+    const cinT = ml.cin == null ? 0 : ml.cin > -50 ? 1 : ml.cin < -200 ? 0 : (200 + ml.cin) / 150;
+    stp = Math.max(0, ml.cape / 1500 * (esrh / 150) * shrT * lclT * cinT);
+  }
+  let scp = 0;
+  if (esrh != null && ebwdMs != null) {
+    const shrT = ebwdMs < 10 ? 0 : ebwdMs > 20 ? 1 : ebwdMs / 20;
+    const cinT = mu.cin == null || mu.cin > -40 ? 1 : -40 / mu.cin;
+    scp = mu.cape / 1e3 * (esrh / 50) * shrT * cinT;
+  }
+  const sherbs3 = shr3 != null && lr03 != null && lr75 != null ? shr3 * 0.514444 / 26 * (lr03 / 5.2) * (lr75 / 5.6) : null;
+  const sherbe = ebwdMs != null && lr03 != null && lr75 != null ? ebwdMs / 27 * (lr03 / 5.2) * (lr75 / 5.6) : null;
+  return { sb, ml, mu, muP: G.p[kmu], effBot: zb, effTop: zt, effElevated: effBot != null && effBot > 0, bk, esrh, ebwdKt, shr1, shr3, shr6, srh05, srh1, srh3, lr75, lr03, pw, frz, wbz, dcape, stp, scp, sherbs3, sherbe };
+}
+__name(soundingParams, "soundingParams");
+
+var BUFKIT_MODELS = ["HRRR", "RAP", "NAM4KM", "NAM", "GFS"];
+async function bufkitProfiles(lat, lon, model, ua) {
+  return fetchJSON(`https://mesonet.agron.iastate.edu/api/1/nws/bufkit.json?lat=${lat.toFixed(3)}&lon=${lon.toFixed(3)}&model=${model}&fall=1`, ua, 600);
+}
+__name(bufkitProfiles, "bufkitProfiles");
+function hourZ(ms) {
+  return new Date(ms).toISOString().slice(0, 13) + "Z";
+}
+__name(hourZ, "hourZ");
+async function stormEnvironment(lat, lon, ua, opts = {}) {
+  const hours = Math.min(Math.max(Math.round(Number(opts.hours) || 12), 1), 48);
+  const asked = String(opts.model || "").toUpperCase();
+  const order = BUFKIT_MODELS.includes(asked) ? [asked] : hours > 15 ? ["NAM4KM", "NAM", "GFS"] : ["HRRR", "RAP"];
+  const now = Date.now(), start = Math.floor(now / 36e5) * 36e5, end = now + hours * 36e5;
+  const errs = [];
+  for (const model of order) {
+    let d;
+    try {
+      d = await bufkitProfiles(lat, lon, model, ua);
+    } catch (e) {
+      errs.push(`${model}: ${e.message}`);
+      continue;
+    }
+    let profs = (d.profiles || []).filter((p) => {
+      const t = Date.parse(p.time);
+      return t >= start && t <= end;
+    });
+    if (!profs.length) {
+      errs.push(`${model}: no forecast hours in the window (run ${d.source?.run_time || "?"})`);
+      continue;
+    }
+    // Hourly for the first 12 h, then 3-hourly.
+    profs = profs.filter((p) => {
+      const h = (Date.parse(p.time) - start) / 36e5;
+      return h <= 12 || h % 3 === 0;
+    });
+    const rows = [];
+    for (const pr of profs) {
+      const S = soundingFromBufkit(pr);
+      if (!S) continue;
+      const x = soundingParams(S);
+      const R = (v, d2 = 0) => v == null || !Number.isFinite(v) ? null : Math.round(v * 10 ** d2) / 10 ** d2;
+      const ft = (m) => m == null ? null : Math.round(m * 3.28084 / 100) * 100;
+      const par = (pc, extra) => ({ cape: R(pc.cape), cin: pc.lfcP == null ? null : R(pc.cin), lcl_m: R(pc.lclZ, -1), lfc_m: R(pc.lfcZ, -1), ...extra });
+      rows.push({
+        valid: hourZ(Date.parse(pr.time)),
+        sfc: { t_F: R(S.G.t[0] * 9 / 5 + 32), td_F: R(S.G.td[0] * 9 / 5 + 32), wind: motionStr(windAtZ(S.K, 0)) },
+        sb: par(x.sb),
+        ml: par(x.ml, { cape_0_3km: R(x.ml.cape3) }),
+        mu: par(x.mu, { from_hPa: R(x.muP), el_kft: x.mu.elZ == null ? null : R(x.mu.elZ * 3.28084 / 1e3, 1) }),
+        lapse_C_km: { "700_500": R(x.lr75, 1), "0_3km": R(x.lr03, 1) },
+        dcape: R(x.dcape),
+        pwat_in: R(x.pw / 25.4, 2),
+        frz_lvl_ft: ft(x.frz),
+        wbz_ft: ft(x.wbz),
+        shear_kt: { "0_1km": R(x.shr1), "0_3km": R(x.shr3), "0_6km": R(x.shr6), eff: R(x.ebwdKt) },
+        srh: { "0_500m": R(x.srh05), "0_1km": R(x.srh1), "0_3km": R(x.srh3), eff: R(x.esrh) },
+        eff_inflow_m: x.effBot == null ? null : x.effElevated ? `${R(x.effBot, -1)}-${R(x.effTop, -1)} (elevated)` : `0-${R(x.effTop, -1)}`,
+        bunkers_rm: motionStr(x.bk?.rm),
+        bunkers_lm: motionStr(x.bk?.lm),
+        mean_wind_0_6km: motionStr(x.bk?.mean),
+        stp_eff: R(x.stp, 1),
+        scp_eff: R(x.scp, 1),
+        sherbs3: R(x.sherbs3, 2),
+        sherbe: R(x.sherbe, 2)
+      });
+    }
+    if (!rows.length) {
+      errs.push(`${model}: profiles unusable`);
+      continue;
+    }
+    const peak = (get, unit) => {
+      let best = null;
+      for (const r of rows) {
+        const v = get(r);
+        if (v != null && (best == null || v > best.v)) best = { v, t: r.valid };
+      }
+      return best && best.v > 0 ? `${best.v}${unit} at ${best.t}` : null;
+    };
+    const hslc = rows.filter((r) => (r.sb.cape ?? 0) <= 500 && (r.shear_kt["0_6km"] ?? 0) >= 35).map((r) => r.valid);
+    const stn = d.source || {};
+    const sLat = Number(d.lat), sLon = Number(d.lon);
+    return {
+      point: { lat, lon },
+      model,
+      run: stn.run_time ? hourZ(Date.parse(stn.run_time)) : null,
+      station: {
+        id: stn.station || null,
+        distance_mi: Number.isFinite(sLat) ? Math.round(haversineMi(lat, lon, sLat, sLon)) : null,
+        direction: Number.isFinite(sLat) ? compass16(bearingDeg(lat, lon, sLat, sLon)) : null
+      },
+      skipped: errs.length ? errs : void 0,
+      summary: {
+        peak_mlcape: peak((r) => r.ml.cape, " J/kg"),
+        peak_mucape: peak((r) => r.mu.cape, " J/kg"),
+        peak_0_1km_srh: peak((r) => r.srh["0_1km"], " m2/s2"),
+        peak_eff_srh: peak((r) => r.srh.eff, " m2/s2"),
+        peak_0_6km_shear: peak((r) => r.shear_kt["0_6km"], " kt"),
+        peak_stp_eff: peak((r) => r.stp_eff, ""),
+        peak_scp_eff: peak((r) => r.scp_eff, ""),
+        peak_sherbs3: peak((r) => r.sherbs3, ""),
+        hslc_hours: hslc.length ? hslc : null
+      },
+      hours: rows
+    };
+  }
+  throw new Error(errs.join("; ") || "no model soundings");
+}
+__name(stormEnvironment, "stormEnvironment");
+async function getStormEnvironment(lat, lon, ua, hours, model) {
+  try {
+    const o = await stormEnvironment(lat, lon, ua, { hours, model });
+    return JSON.stringify({
+      ...o,
+      note: `${o.model} forecast soundings (run ${o.run}) at BUFKIT site ${o.station.id}, ${o.station.distance_mi} mi ${o.station.direction} of the point, via the Iowa Environmental Mesonet. Parameters computed here from the native model levels with SPC/SHARPpy definitions: virtual-temperature parcels; ML = lowest 100 hPa; MU = max theta-e in the lowest 300 hPa; CIN null means no LFC; effective inflow layer = CAPE >= 100 J/kg and CIN >= -250 J/kg (null = none, i.e. no surface-based or elevated inflow; 'elevated' = base above ground, STP then 0); SRH and the effective layer use Bunkers right-mover motion; eff shear = effective inflow base to half the MU EL height; heights AGL; storm motions are 'from' direction/speed. stp_eff and scp_eff are SPC's effective-layer STP and SCP. sherbs3/sherbe (Sherburn & Parker 2014) discriminate significant severe in high-shear/low-CAPE setups, ~1+ favoring it; hslc_hours lists hours with SBCAPE <= 500 J/kg and 0-6 km shear >= 35 kt. A model forecast, not an observation: check the first hours against current surface obs before leaning on it.`
+    });
+  } catch (e) {
+    return JSON.stringify({ error: `Storm environment unavailable: ${e.message}` });
+  }
+}
+__name(getStormEnvironment, "getStormEnvironment");
+
+// ---- Storm cells: the WSR-88D storm attribute table, tracked ----
+function attrTimeMs(s) {
+  const m = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)/.exec(String(s || "").trim());
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) : NaN;
+}
+__name(attrTimeMs, "attrTimeMs");
+function stormAttrRow(get) {
+  const lat = numOrNull(get("lat")), lon = numOrNull(get("lon"));
+  const t = get("t");
+  if (!Number.isFinite(t) || lat == null || lon == null) return null;
+  const meso = parseInt(String(get("meso") ?? ""), 10);
+  const tvs = String(get("tvs") ?? "").trim().toUpperCase();
+  return {
+    t,
+    id: String(get("id") ?? "").trim(),
+    radar: String(get("radar") ?? "").trim(),
+    lat,
+    lon,
+    range_km: numOrNull(get("range")),
+    vil: numOrNull(get("vil")),
+    dbz: numOrNull(get("dbz")),
+    dbzh: numOrNull(get("dbzh")),
+    top: numOrNull(get("top")),
+    posh: numOrNull(get("posh")),
+    poh: numOrNull(get("poh")),
+    size: numOrNull(get("size")),
+    meso: Number.isFinite(meso) ? meso : null,
+    tvs: tvs && tvs !== "NONE" ? tvs : null,
+    drct: numOrNull(get("drct")),
+    sknt: numOrNull(get("sknt"))
+  };
+}
+__name(stormAttrRow, "stormAttrRow");
+// IEM archive CSV: VALID,STORM_ID,NEXRAD,AZIMUTH,RANGE,TVS,MESO,POSH,POH,
+// MAX_SIZE,VIL,MAX_DBZ,MAZ_DBZ_H (sic),TOP,DRCT,SKNT,LAT,LON.
+function parseStormAttrCsv(text) {
+  const lines = String(text || "").trim().split(/\r?\n/);
+  const head = (lines[0] || "").split(",").map((s) => s.trim().toUpperCase());
+  const col = (...names) => names.map((n) => head.indexOf(n)).find((i) => i >= 0) ?? -1;
+  const C = { t: col("VALID"), id: col("STORM_ID"), radar: col("NEXRAD"), range: col("RANGE"), tvs: col("TVS"), meso: col("MESO"), posh: col("POSH"), poh: col("POH"), size: col("MAX_SIZE"), vil: col("VIL"), dbz: col("MAX_DBZ"), dbzh: col("MAZ_DBZ_H", "MAX_DBZ_H"), top: col("TOP"), drct: col("DRCT"), sknt: col("SKNT"), lat: col("LAT"), lon: col("LON") };
+  if (C.t < 0 || C.id < 0 || C.lat < 0 || C.lon < 0) return [];
+  const rows = [];
+  for (const ln of lines.slice(1)) {
+    const f = ln.split(",");
+    const r = stormAttrRow((k) => k === "t" ? attrTimeMs(f[C.t]) : C[k] < 0 ? null : f[C[k]]);
+    if (r) rows.push(r);
+  }
+  return rows;
+}
+__name(parseStormAttrCsv, "parseStormAttrCsv");
+// IEM's current table (latest scan of every radar), for when the archive
+// request fails or the point's radar has nothing: no history, so no trends.
+function parseStormAttrGeojson(d) {
+  const keys = { id: "storm_id", radar: "nexrad", range: "range", tvs: "tvs", meso: "meso", posh: "posh", poh: "poh", size: "max_size", vil: "vil", dbz: "max_dbz", dbzh: "max_dbz_height", top: "top", drct: "drct", sknt: "sknt" };
+  return (d.features || []).map((f) => {
+    const p = f.properties || {}, c = f.geometry?.coordinates || [];
+    return stormAttrRow((k) => k === "t" ? Date.parse(p.valid) : k === "lat" ? c[1] : k === "lon" ? c[0] : p[keys[k]]);
+  }).filter(Boolean);
+}
+__name(parseStormAttrGeojson, "parseStormAttrGeojson");
+// Group by cell id into tracks; break a track where the id was reused (a
+// jump the cell's own motion can't explain, or a gap over 15 min).
+function stormTracks(rows) {
+  const by = /* @__PURE__ */ new Map();
+  for (const r of rows) {
+    const k = `${r.radar}:${r.id}`;
+    if (!by.has(k)) by.set(k, []);
+    by.get(k).push(r);
+  }
+  const tracks = [];
+  for (const list of by.values()) {
+    list.sort((a, b) => a.t - b.t);
+    let seg = [];
+    for (const r of list) {
+      const prev = seg[seg.length - 1];
+      if (prev) {
+        if (r.t === prev.t) continue;
+        const dtH = (r.t - prev.t) / 36e5;
+        const km = haversineMi(prev.lat, prev.lon, r.lat, r.lon) * 1.609;
+        const maxKm = Math.max(prev.sknt || 0, r.sknt || 0, 25) * 1.852 * dtH * 1.8 + 12;
+        if (dtH > 0.25 || km > maxKm) seg = [];
+      }
+      seg.push(r);
+    }
+    if (seg.length) tracks.push(seg);
+  }
+  return tracks;
+}
+__name(stormTracks, "stormTracks");
+// Two-scan means now vs ~15 min ago (single scans are too noisy to trend).
+function cellTrend(seg) {
+  const tEnd = seg[seg.length - 1].t;
+  const recent = seg.filter((r) => r.t >= tEnd - 7 * 6e4);
+  const prior = seg.filter((r) => r.t <= tEnd - 12 * 6e4 && r.t >= tEnd - 25 * 6e4);
+  const tracked = Math.round((tEnd - seg[0].t) / 6e4);
+  if (!prior.length) return { label: "new or briefly tracked", tracked_min: tracked };
+  const avg = (a, k) => {
+    const v = a.map((r) => r[k]).filter((x) => x != null);
+    return v.length ? v.reduce((s, x) => s + x, 0) / v.length : null;
+  };
+  const dif = (k) => {
+    const a = avg(recent, k), b = avg(prior, k);
+    return a == null || b == null ? null : a - b;
+  };
+  const vil0 = avg(prior, "vil") ?? 0;
+  const d = { vil: dif("vil"), top: dif("top"), dbzh: dif("dbzh"), dbz: dif("dbz"), posh: dif("posh") };
+  const why = [];
+  let up = 0, down = 0;
+  const sgn = (v, digits = 0) => `${v > 0 ? "+" : ""}${v.toFixed(digits)}`;
+  const test = (v, th, text) => {
+    if (v == null) return;
+    if (v >= th) {
+      up++;
+      why.push(text(v));
+    } else if (v <= -th) {
+      down++;
+      why.push(text(v));
+    }
+  };
+  test(d.vil, Math.max(5, 0.2 * vil0), (v) => `VIL ${sgn(v)} kg/m2`);
+  test(d.top, 3, (v) => `echo top ${sgn(v, 1)} kft`);
+  test(d.dbzh, 3, (v) => `max-dBZ height ${sgn(v, 1)} kft`);
+  test(d.posh, 20, (v) => `POSH ${sgn(v)}%`);
+  const mx = (a, k) => Math.max(0, ...a.map((r) => r[k] ?? 0));
+  if (mx(recent, "meso") - mx(prior, "meso") >= 2) {
+    up++;
+    why.push(`MDA rank ${mx(prior, "meso") || "none"} -> ${mx(recent, "meso")}`);
+  }
+  if (recent.some((r) => r.tvs) && !prior.some((r) => r.tvs)) {
+    up++;
+    why.push("new TVS detection");
+  }
+  const label = up && down ? "mixed signals" : up >= 2 ? "strengthening" : up ? "possibly strengthening" : down >= 2 ? "weakening" : down ? "possibly weakening" : "steady";
+  const r1 = (v) => v == null ? null : Math.round(v * 10) / 10;
+  return {
+    label,
+    over_min: Math.round((avg(recent, "t") - avg(prior, "t")) / 6e4),
+    tracked_min: tracked,
+    signals: why.length ? why : void 0,
+    changes: { vil: r1(d.vil), top_kft: r1(d.top), max_dbz: r1(d.dbz), max_dbz_height_kft: r1(d.dbzh), posh: r1(d.posh) }
+  };
+}
+__name(cellTrend, "cellTrend");
+function hhmmZ(ms) {
+  return new Date(ms).toISOString().slice(11, 16) + "Z";
+}
+__name(hhmmZ, "hhmmZ");
+function hailStr(size) {
+  return size == null || size <= 0 ? null : size < 0.5 ? '<0.50"' : `${size.toFixed(2)}"`;
+}
+__name(hailStr, "hailStr");
+function scanLine(r) {
+  return [
+    hhmmZ(r.t),
+    `VIL ${r.vil ?? "?"}`,
+    `${r.dbz ?? "?"} dBZ @ ${r.dbzh ?? "?"} kft`,
+    `top ${r.top ?? "?"} kft`,
+    `POSH ${r.posh ?? 0}%`,
+    hailStr(r.size) ? `hail ${hailStr(r.size)}` : null,
+    r.meso ? `MDA ${r.meso}` : null,
+    r.tvs
+  ].filter(Boolean).join(", ");
+}
+__name(scanLine, "scanLine");
+// Distance/bearing from the point and closest approach on the cell's
+// current motion (flat-earth, fine at these ranges).
+function cellGeometry(r, lat, lon) {
+  const mi = haversineMi(lat, lon, r.lat, r.lon);
+  const out = {
+    distance_mi: Math.round(mi),
+    direction: compass16(bearingDeg(lat, lon, r.lat, r.lon)),
+    motion: null,
+    closest_approach: null
+  };
+  if (!(r.sknt > 0) || r.drct == null) return out;
+  const to = (r.drct + 180) % 360;
+  out.motion = `toward ${compass16(to)} at ${Math.round(r.sknt * 1.15078)} mph (from ${Math.round(r.drct)} deg/${Math.round(r.sknt)} kt)`;
+  const kmh = r.sknt * 1.852, a = to * Math.PI / 180;
+  const x = (r.lon - lon) * 111.32 * Math.cos(lat * Math.PI / 180), y = (r.lat - lat) * 110.57;
+  const vx = kmh * Math.sin(a), vy = kmh * Math.cos(a);
+  const tH = -(x * vx + y * vy) / (vx * vx + vy * vy);
+  if (tH <= 0) out.closest_approach = "moving away";
+  else {
+    out.closest_approach = {
+      distance_mi: Math.round(Math.hypot(x + vx * tH, y + vy * tH) / 1.609),
+      in_min: Math.round(tH * 60),
+      at: hhmmZ(r.t + tH * 36e5)
+    };
+  }
+  return out;
+}
+__name(cellGeometry, "cellGeometry");
+
+// Active SVR/TOR warnings near the point, with each one's tag history.
+var CONV_WARN_TAGS = ["tornadoDetection", "tornadoDamageThreat", "thunderstormDamageThreat", "maxHailSize", "hailThreat", "maxWindGust", "windThreat"];
+function convWarnTags(p) {
+  const o = {};
+  for (const k of CONV_WARN_TAGS) {
+    const v = p?.parameters?.[k];
+    if (v && v.length && String(v[0]).trim()) o[k] = String(v[0]).trim();
+  }
+  return o;
+}
+__name(convWarnTags, "convWarnTags");
+// "2026-12-06T13:13:00-00:00...storm...236DEG...30KT...32.56,-90.6 32.4,-90.7"
+function parseEventMotion(s) {
+  const m = /^(\S+?)\.\.\.[A-Za-z ]+\.\.\.(\d+)DEG\.\.\.(\d+)KT\.\.\.(.+)$/.exec(String(s || "").trim());
+  if (!m) return null;
+  const pts = m[4].trim().split(/\s+/).map((pr) => pr.split(",").map(Number)).filter((a) => a.length === 2 && a.every(Number.isFinite));
+  if (!pts.length) return null;
+  const c = pts.reduce((s, [a, b]) => [s[0] + a / pts.length, s[1] + b / pts.length], [0, 0]);
+  return { t: Date.parse(m[1].replace(/-00:00$/, "Z")), from: +m[2], kt: +m[3], lat: c[0], lon: c[1], line: pts.length > 1 };
+}
+__name(parseEventMotion, "parseEventMotion");
+function geomDistanceMi(lat, lon, g) {
+  if (!g) return null;
+  if (pointInGeometry([lon, lat], g)) return 0;
+  const rings = g.type === "Polygon" ? g.coordinates : g.type === "MultiPolygon" ? g.coordinates.flat() : [];
+  let best = Infinity;
+  for (const ring of rings) for (const [x, y] of ring) best = Math.min(best, haversineMi(lat, lon, y, x));
+  return Number.isFinite(best) ? best : null;
+}
+__name(geomDistanceMi, "geomDistanceMi");
+async function nearbyConvectiveWarnings(lat, lon, ua, radiusMi) {
+  const d = await nwsJSON("https://api.weather.gov/alerts/active?status=actual&event=Tornado%20Warning,Severe%20Thunderstorm%20Warning", ua, 60);
+  const near = [];
+  for (const f of d.features || []) {
+    const p = f.properties || {};
+    const vtec = /\/O\.([A-Z]{3})\.([A-Z]{4})\.(TO|SV)\.W\.(\d{4})\./.exec(String(p.parameters?.VTEC?.[0] || ""));
+    if (vtec && (vtec[1] === "CAN" || vtec[1] === "EXP")) continue;
+    const mi = geomDistanceMi(lat, lon, f.geometry);
+    if (mi == null || mi > radiusMi) continue;
+    near.push({ p, f, mi, vtec });
+  }
+  near.sort((a, b) => a.mi - b.mi);
+  return Promise.all(near.slice(0, 8).map(async ({ p, mi, vtec }) => {
+    const refs = (p.references || []).filter((r) => r && r["@id"]).sort((a, b) => String(a.sent).localeCompare(String(b.sent))).slice(-5);
+    const prior = await Promise.all(refs.map((r) => nwsJSON(r["@id"], ua, 86400).then((x) => x.properties || x).catch(() => null)));
+    const steps = [...prior.filter(Boolean), p].map((q) => ({ sent: q.sent, tags: convWarnTags(q) }));
+    const escalation = [];
+    for (const k of CONV_WARN_TAGS) {
+      const seq = [];
+      for (const s of steps) if (s.tags[k] != null && seq[seq.length - 1] !== s.tags[k]) seq.push(s.tags[k]);
+      if (seq.length > 1) escalation.push(`${k}: ${seq.join(" -> ")}`);
+    }
+    const mo = parseEventMotion(p.parameters?.eventMotionDescription?.[0]);
+    return {
+      event: p.event,
+      office: vtec ? vtec[2] : p.senderName,
+      etn: vtec ? Number(vtec[4]) : null,
+      action: vtec ? vtec[1] : p.messageType,
+      first_issued: steps[0]?.sent || p.sent,
+      last_update: p.sent,
+      expires: p.parameters?.eventEndingTime?.[0] || p.ends || p.expires,
+      areas: p.areaDesc,
+      contains_point: mi === 0,
+      distance_mi: Math.round(mi),
+      storm: mo ? {
+        at: hhmmZ(mo.t),
+        location: `${Math.round(haversineMi(lat, lon, mo.lat, mo.lon))} mi ${compass16(bearingDeg(lat, lon, mo.lat, mo.lon))} of the point${mo.line ? " (line of storms)" : ""}`,
+        motion: `toward ${compass16((mo.from + 180) % 360)} at ${Math.round(mo.kt * 1.15078)} mph`
+      } : null,
+      tags: convWarnTags(p),
+      tag_changes: escalation.length ? escalation : null,
+      updates: steps.length,
+      _mo: mo
+    };
+  }));
+}
+__name(nearbyConvectiveWarnings, "nearbyConvectiveWarnings");
+
+async function stormCells(lat, lon, ua, opts = {}) {
+  const radiusMi = Math.min(Math.max(Number(opts.radius_mi) || 100, 10), 200);
+  const minutes = Math.min(Math.max(Number(opts.minutes) || 45, 20), 120);
+  let radar = String(opts.radar || "").trim().toUpperCase();
+  if (/^[KPT][A-Z]{3}$/.test(radar)) radar = radar.slice(1);
+  if (!/^[A-Z0-9]{3}$/.test(radar)) {
+    const pt = await pointInfo(lat, lon, ua);
+    const rs = String(pt?.properties?.radarStation || "").toUpperCase();
+    radar = rs.length === 4 ? rs.slice(1) : rs;
+  }
+  if (!/^[A-Z0-9]{3}$/.test(radar)) throw new Error("no WSR-88D found for this point");
+  const end = Date.now(), fmt = (ms) => new Date(ms).toISOString().slice(0, 16) + "Z";
+  const [csv, warn] = await Promise.allSettled([
+    fetchText(`https://mesonet.agron.iastate.edu/cgi-bin/request/gis/nexrad_storm_attrs.py?fmt=csv&radar=${radar}&sts=${fmt(end - (minutes + 8) * 6e4)}&ets=${fmt(end)}`, ua, 60),
+    nearbyConvectiveWarnings(lat, lon, ua, radiusMi)
+  ]);
+  let rows = csv.status === "fulfilled" ? parseStormAttrCsv(csv.value) : [];
+  let source = `${radar} storm attribute table, last ${minutes} min`;
+  if (!rows.length) {
+    // Archive empty or down: the latest scan from every radar, de-duplicated
+    // where neighbouring radars see the same cell (keep the closer radar's).
+    const cur = parseStormAttrGeojson(await fetchJSON("https://mesonet.agron.iastate.edu/geojson/nexrad_attr.geojson", ua, 60)).filter((r) => haversineMi(lat, lon, r.lat, r.lon) <= radiusMi).sort((a, b) => (a.range_km ?? 999) - (b.range_km ?? 999));
+    rows = [];
+    for (const r of cur) if (!rows.some((k) => haversineMi(k.lat, k.lon, r.lat, r.lon) < 6)) rows.push(r);
+    source = `latest scan from all radars (no ${radar} history${csv.status === "rejected" ? `: ${csv.reason?.message || "request failed"}` : ""}); no trends available`;
+  }
+  const newest = rows.reduce((m, r) => Math.max(m, r.t), 0);
+  // Only cells in the latest volume scan: one missing from it has dissipated,
+  // merged, or dropped off the radar's 32-cell table.
+  const active = stormTracks(rows).filter((seg) => seg[seg.length - 1].t >= newest - 2 * 6e4);
+  const cells = active.map((seg) => {
+    const r = seg[seg.length - 1];
+    const geo = cellGeometry(r, lat, lon);
+    const score = (r.vil ?? 0) + (r.posh ?? 0) / 2 + ((r.meso ?? 0) >= 5 ? 15 : 0) + (r.tvs ? 40 : 0);
+    const ca = geo.closest_approach;
+    const approaching = ca && typeof ca === "object" && ca.distance_mi <= 15 && ca.in_min <= 90;
+    return { seg, r, geo, score, approaching };
+  }).filter((c) => c.geo.distance_mi <= radiusMi || c.geo.closest_approach?.distance_mi <= 25 && c.geo.closest_approach?.in_min <= 120);
+  const warnings = warn.status === "fulfilled" ? warn.value : [];
+  // Tie each warning to the cell nearest its storm position (projected to
+  // the cell's scan time along the warning's motion).
+  for (const w of warnings) {
+    const mo = w._mo;
+    delete w._mo;
+    if (!mo || !Number.isFinite(mo.t)) continue;
+    let best = null;
+    for (const c of cells) {
+      const dtH = (c.r.t - mo.t) / 36e5, a = (mo.from + 180) * Math.PI / 180, km = mo.kt * 1.852 * dtH;
+      const pl = mo.lat + km * Math.cos(a) / 110.57, po = mo.lon + km * Math.sin(a) / (111.32 * Math.cos(mo.lat * Math.PI / 180));
+      const d2 = haversineMi(pl, po, c.r.lat, c.r.lon);
+      if (d2 <= 12 && (!best || d2 < best.d)) best = { c, d: d2 };
+    }
+    if (best) {
+      w.cell = `${best.c.r.radar} ${best.c.r.id}`;
+      (best.c.warnings ||= []).push(`${w.event} (${w.office} #${w.etn})`);
+    }
+  }
+  cells.sort((a, b) => a.approaching !== b.approaching ? a.approaching ? -1 : 1 : a.approaching ? a.geo.closest_approach.in_min - b.geo.closest_approach.in_min : b.score - a.score);
+  return {
+    point: { lat, lon },
+    radar,
+    source,
+    latest_scan: newest ? hhmmZ(newest) : null,
+    scan_age_min: newest ? Math.round((end - newest) / 6e4) : null,
+    radius_mi: radiusMi,
+    cells_in_range: cells.length,
+    cells: cells.slice(0, 10).map((c) => ({
+      cell: `${c.r.radar} ${c.r.id}`,
+      lat: r2(c.r.lat),
+      lon: r2(c.r.lon),
+      ...c.geo,
+      latest: {
+        time: hhmmZ(c.r.t),
+        vil_kg_m2: c.r.vil,
+        max_dbz: c.r.dbz,
+        max_dbz_height_kft: c.r.dbzh,
+        top_kft: c.r.top,
+        posh_pct: c.r.posh,
+        poh_pct: c.r.poh,
+        max_hail: hailStr(c.r.size),
+        mda_rank: c.r.meso,
+        tvs: c.r.tvs
+      },
+      trend: c.seg.length > 1 ? cellTrend(c.seg) : null,
+      scans: c.seg.slice(-8).map(scanLine),
+      warnings: c.warnings || null
+    })),
+    warnings,
+    warnings_error: warn.status === "rejected" ? String(warn.reason?.message || warn.reason) : void 0
+  };
+}
+__name(stormCells, "stormCells");
+async function getStormCells(lat, lon, ua, opts) {
+  try {
+    const o = await stormCells(lat, lon, ua, opts);
+    return JSON.stringify({
+      ...o,
+      note: "Storm cells from the WSR-88D's own algorithms (SCIT tracking, HDA hail, MDA mesocyclone, TVS) via the Iowa Environmental Mesonet, ordered: cells forecast to pass within 15 mi in the next 90 min first (soonest first), then by intensity. Automated output, not analyst-verified: values jump scan to scan, so read 'trend' (two-scan means ~15 min apart) and 'scans' (oldest to newest) rather than one scan. VIL kg/m2; heights kft ARL; POSH = probability of severe (1\"+) hail, POH = any hail; MDA strength rank 1-25 with 5+ the mesocyclone threshold; a TVS is an algorithm detection, not a confirmed tornado. Rising VIL, echo top and max-dBZ height mark an intensifying updraft; a falling max-dBZ height with falling VIL after a peak marks a collapsing core (downburst risk). Motion is the radar's forecast track; closest_approach assumes it holds. Warnings: active NWS SVR/TOR warnings within the radius, with their impact tags and how those tags changed across updates (tag_changes, oldest -> newest); 'cell' ties a warning to a tracked cell. For whether a cell will strengthen, pair this with get_storm_environment at the cell's lat/lon and at the user's point."
+    });
+  } catch (e) {
+    return JSON.stringify({ error: `Storm cells unavailable: ${e.message}` });
+  }
+}
+__name(getStormCells, "getStormCells");
+
 var TOOLS = [
   {
     type: "function",
@@ -2979,6 +3967,39 @@ var TOOLS = [
   {
     type: "function",
     function: {
+      name: "get_storm_environment",
+      description: "Near-storm environment from model forecast soundings (HRRR by default; RAP, NAM4KM, NAM or GFS on request) at the nearest BUFKIT site, hourly for the next hours: SB/ML/MU CAPE, CIN, LCL/LFC, 0-3 km MLCAPE, 700-500 and 0-3 km lapse rates, DCAPE, PWAT, freezing and wet-bulb-zero heights, 0-1/0-3/0-6 km and effective bulk shear, 0-500 m/0-1/0-3 km and effective SRH, Bunkers storm motion, effective-layer STP and SCP, SHERB for high-shear/low-CAPE setups, plus peaks and HSLC hours. Use for any question about instability, shear, storm mode, tornado/hail/wind potential, or whether storms will strengthen or weaken — and the only source for these numbers. Pass a storm cell's lat/lon (from get_storm_cells) to see the air it is moving into.",
+      parameters: {
+        type: "object",
+        properties: {
+          lat: { type: "number" },
+          lon: { type: "number" },
+          hours: { type: "number", description: "Hours ahead (default 12, max 48; hourly to 12 h, then 3-hourly). Over 15 h switches the default model to the 3 km NAM, since HRRR BUFKIT runs out at 18 h." },
+          model: { type: "string", enum: ["HRRR", "RAP", "NAM4KM", "NAM", "GFS"], description: "Override the model (default HRRR, falling back to RAP)." }
+        }
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_storm_cells",
+      description: "Storm cells on the point's WSR-88D right now and how each has trended over the last ~45 min, from the radar's own algorithms: VIL, max dBZ and its height, echo top, POSH/POH and max hail size, MDA mesocyclone rank, TVS, motion, distance/direction from the point and closest approach (distance, minutes, time). Each cell gets a trend label (strengthening / weakening / steady / mixed) with the signals behind it, and its last 8 scans. Also every active Severe Thunderstorm and Tornado Warning within the radius with its impact tags (tornado detection, damage threat, max hail, max wind) and how those tags changed across updates, tied to the cell it covers. Use whenever storms are on radar near the user, for 'will it hit us / when', and for 'is it strengthening or weakening'.",
+      parameters: {
+        type: "object",
+        properties: {
+          lat: { type: "number" },
+          lon: { type: "number" },
+          radius_mi: { type: "number", description: "Radius in miles (default 100, max 200). Cells forecast to pass within 25 mi in the next 2 h are included even if farther." },
+          minutes: { type: "number", description: "History window in minutes (default 45, max 120)" },
+          radar: { type: "string", description: "3-letter WSR-88D id to use instead of the point's own radar (e.g. HTX)" }
+        }
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
       name: "get_local_experts",
       description: "Recent X posts from local broadcast meteorologists (default: James Spann, ABC 33/40 Birmingham): their read on timing, mode and hazards, and damage or flooding reports they relay. Read only when weather is active at the point (alert, SPC Day 1 MRGL+, tropical threat, or nearby storm reports); non-weather posts are filtered out. Expert commentary, not observations.",
       parameters: {
@@ -3080,6 +4101,10 @@ async function executeToolCall(name, input, defaultLoc, env2) {
       return getLocalStormReports(lat, lon, ua, input.radius_mi, input.hours);
     case "get_area_observations":
       return getAreaObservations(lat, lon, ua, input.radius_mi);
+    case "get_storm_environment":
+      return getStormEnvironment(lat, lon, ua, input.hours, input.model);
+    case "get_storm_cells":
+      return getStormCells(lat, lon, ua, { radius_mi: input.radius_mi, minutes: input.minutes, radar: input.radar });
     case "get_local_experts":
       return getLocalExperts(env2, ua, lat, lon, input.limit, input.include_x === true);
     case "get_storm_reports":
@@ -7771,16 +8796,7 @@ async function spcDay1AtPoint(lat, lon, ua) {
   const entries = await Promise.all(
     Object.entries(layerUrls).map(async ([k, url]) => [k, await fetchSPCLayer(url, ua)])
   );
-  const atPoint = {};
-  for (const [k, gj] of entries) {
-    const hit = gj ? findHighestRiskAtPoint(gj, pt) : null;
-    if (k === "categorical") {
-      atPoint.categorical = hit ? { label: hit.label, rank: hit.rank } : { label: "none", rank: 0 };
-    } else {
-      atPoint[k] = hit ? { probability: `${hit.label}%`, significant: hit.sig } : null;
-    }
-  }
-  return atPoint;
+  return spcLayersAtPoint(entries, pt).atPoint;
 }
 __name(spcDay1AtPoint, "spcDay1AtPoint");
 function briefPeriod(p) {
@@ -7986,6 +9002,12 @@ async function gatherDiscussionInputs(lat, lon, env2) {
       return null;
     }
   };
+  // An SPC outlook can come back with its text but some polygon layers lost;
+  // those read "unavailable" in the section, and are listed here as well.
+  for (const d of [1, 2, 3]) {
+    const lost = parse(raw[`spc${d}`])?.unavailable_layers;
+    if (Array.isArray(lost) && lost.length) unavailable.push(`SPC Day ${d} outlook map (${lost.join(", ")})`);
+  }
   const fc = parse(raw.forecast);
   if (!fc || !Array.isArray(fc.periods) || !fc.periods.length) return { fc: null };
   const tzInfo = localTimeInfo(fc.timeZone);
@@ -8407,7 +9429,9 @@ Tool selection (call in parallel where independent):
 - "What's it doing right now?" \u2192 get_current_observations FIRST, plus get_active_alerts. Add get_metar_taf if a closer airport exists or aviation context matters.
 - "Today / this week" forecast \u2192 get_forecast + get_active_alerts (+ get_hourly_forecast if timing matters).
 - "Severe risk?" \u2192 get_spc_convective_outlook (days 1-3 as appropriate), get_spc_active_watches, get_spc_mesoscale_discussions, get_active_alerts. Multi-day setup: include get_spc_day48_outlook.
-- Active severe event \u2192 get_active_alerts + get_local_storm_reports (ground truth near the user) + get_area_observations + get_spc_mesoscale_discussions \u2192 then get_spc_mesoscale_discussion for the relevant MD number. Add get_local_experts for the local broadcast read. Offer get_radar_image_url for the nearest site.
+- Active severe event \u2192 get_storm_cells (what is on radar, trends, warnings and their tags) + get_active_alerts + get_local_storm_reports (ground truth near the user) + get_area_observations + get_spc_mesoscale_discussions \u2192 then get_spc_mesoscale_discussion for the relevant MD number. Add get_local_experts for the local broadcast read. Offer get_radar_image_url for the nearest site.
+- "Will these storms strengthen / weaken / hold together / reach us?" \u2192 get_storm_cells, then get_storm_environment at the user's point (and at the lead cell's lat/lon when it is far away), plus get_spc_mesoscale_discussions and get_area_observations. For "when", add get_hourly_forecast and get_afd. Method below.
+- Setup questions (instability, shear, tornado/hail/wind potential, storm mode, "is the parameter space there?") \u2192 get_storm_environment + get_spc_convective_outlook, plus get_afd for the forecaster's read.
 - "What's happening / what should I expect / how bad could it get?" \u2192 a synthesis (below): get_current_observations + get_area_observations + get_local_storm_reports + get_active_alerts + get_hourly_forecast + get_afd, plus the outlook tools that fit the hazard, and get_local_experts.
 - "What is BMX/HUN/OUN saying?" \u2192 get_afd for that office.
 - Fire weather \u2192 get_spc_fire_weather_outlook + relevant AFD.
@@ -8419,8 +9443,8 @@ Tool selection (call in parallel where independent):
 - Radar embed request \u2192 get_radar_image_url (default to the user's local office's radar site).
 
 Style:
-- Use real meteorological terminology: CAPE/MUCAPE/MLCAPE, 0\u20131 km / 0\u20136 km bulk shear, SRH, EHI, STP, EML, dryline, warm sector, LLJ, RAP/HRRR/NAM/GFS guidance, LCL/LFC, hodograph curvature, etc.
-- Quote SPC category codes explicitly (TSTM, MRGL, SLGT, ENH, MDT, HIGH) and quote tornado/wind/hail probability percentages with hatched (significant) status when present.
+- Use real meteorological terminology: CAPE/MUCAPE/MLCAPE, 0\u20131 km / 0\u20136 km bulk shear, SRH, STP, SCP, EML, dryline, warm sector, LLJ, LCL/LFC, hodograph curvature, etc. But every parameter value you state must come from a tool result or an official product (get_storm_environment, an SPC MD, an AFD) and name its source and valid time \u2014 "HRRR 18Z at KBHM, 21Z: MLCAPE 1180 J/kg, ESRH 310 m\u00b2/s\u00b2". Never estimate, round up or infer a number that no tool returned; if you have none, describe the setup qualitatively and say so.
+- Quote SPC category codes explicitly (TSTM, MRGL, SLGT, ENH, MDT, HIGH) and quote tornado/wind/hail probability percentages with their conditional intensity group (CIG1–CIG3) or hatched (significant) status when present. An SPC layer marked unavailable means the fetch failed: say the outlook couldn't be retrieved, never that there is no risk.
 - For AQI, state both the number and the category (e.g., "AQI 112 \u2014 Unhealthy for Sensitive Groups, PM2.5").
 - For current obs, state temperature, dewpoint, wind, and pressure as a one-line headline; only expand when asked.
 - When summarizing an AFD, preserve forecaster reasoning and explicit uncertainty/confidence statements \u2014 don't strip the nuance.
@@ -8431,7 +9455,14 @@ Style:
 Synthesis (when the user wants the overall picture or what could happen):
 1. Readings first: what is happening now, from observations and storm reports, with times, places and distances from the user. Compare them with the forecast for this hour (temperature/dewpoint running ahead or behind, pressure falling faster, rain already exceeding QPF, a boundary sitting somewhere the forecast didn't expect) \u2014 those departures are the evidence.
 2. Then possibilities, each tied to that evidence and to the official products: the most likely outcome at the user's location (timing, hazard, magnitude); a reasonable worst case and what would have to happen for it; what would make it a non-event. Say which observations to watch and what values would tip it one way or the other.
-3. Provenance: storm reports are what people and instruments reported (weigh trained spotters and emergency managers above public or social-media reports); broadcaster posts are expert opinion \u2014 attribute them by name, use them for local nuance, and say where they agree or disagree with NWS/SPC/WPC. Never present a post or an unverified report as an observation.`;
+3. Provenance: storm reports are what people and instruments reported (weigh trained spotters and emergency managers above public or social-media reports); broadcaster posts are expert opinion \u2014 attribute them by name, use them for local nuance, and say where they agree or disagree with NWS/SPC/WPC. Never present a post or an unverified report as an observation.
+
+Intensity (will a storm strengthen or weaken):
+1. Trend: the cell's own radar-algorithm history from get_storm_cells \u2014 VIL, max dBZ and its height, echo top, POSH/max hail, mesocyclone rank, TVS \u2014 and the warning's tag changes (a tornado tag going RADAR INDICATED \u2192 OBSERVED, damage threat rising, hail size climbing). Quote the actual values and scan times. A single-scan jump is noise; a trend over 3+ scans is a signal. Algorithm values are proxies: say so when they are all you have.
+2. Inflow: the environment the cell is moving into, from get_storm_environment at the point it will reach and the hour it gets there (its closest-approach time), not the hour now. Compare with where it is now: CAPE, CIN rising after sunset, effective shear and SRH, LCL, STP/SCP, and whether the storm motion matches Bunkers right-mover (deviant motion often means a supercell).
+3. Mode and interference: discrete vs. clustered vs. linear, cell mergers, outflow undercutting (a cold-pool surge from obs), a boundary in its path (area observations).
+4. Arrival: a time comes only from a cell's closest approach (get_storm_cells), a warning's motion, or the hourly forecast's precipitation timing and the AFD — name which. Never infer arrival from when the model parameters peak, and don't invent a line or second round that no radar, warning or product shows. If nothing on radar is headed for the point, say so and give the forecast's timing with its source.
+5. Verdict: strengthen / maintain / weaken, with the two or three signals that drive it, a timeframe, and what would change your mind (e.g. "if VIL falls below 40 over the next two scans, it is weakening"). The model sounding is guidance, not truth; when observations disagree with it, the observations win.`;
 }
 __name(buildSystemPrompt, "buildSystemPrompt");
 export {
