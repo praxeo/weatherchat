@@ -8,7 +8,7 @@ and taste over hand-holding or consumer-friendly simplification.
 
 ## The whole app is one file
 
-Everything lives in **`index.js`** (~8.3k lines, an esbuild-bundled Worker).
+Everything lives in **`index.js`** (~9.4k lines, an esbuild-bundled Worker).
 There is **no `src/` and no build step to run for edits** — the `// src/index.ts`
 comments are bundler artifacts; edit `index.js` directly. Rough map:
 
@@ -27,7 +27,8 @@ comments are bundler artifacts; edit `index.js` directly. Rough map:
   `getSPCActiveWatches`, `getSPCMesoscaleDiscussion(s)`, `getSPCFireWeatherOutlook`,
   `getSPCDay48Outlook`), `getAirQuality`, `getRiverGauges`, `getNHCTropical`,
   `getMetarTaf`, `getStormReports`, `getAstronomy`, `getDroughtMonitor`,
-  `getCPCOutlook`, `getWPCQPF`. Tropical: `getTropicalStorms` /
+  `getCPCOutlook`, `getWPCQPF`, `getStormEnvironment` / `getStormCells`
+  (see "Storm environment and cell trends"). Tropical: `getTropicalStorms` /
   `nhcStormDetail` (NHC GIS geometry + point-relative facts), which
   `getNHCTropical` (chat tool + discussion) and `handleTropical` share.
 - **`TOOLS` + `executeToolCall`**: the tool schema and dispatcher for the chat
@@ -178,6 +179,68 @@ if both are up top; otherwise after the tiles. The chat system prompt carries a 
 method (readings and obs-vs-forecast departures first, then most likely /
 reasonable worst case / non-event with the signals that tip it, provenance
 rules for reports and broadcaster posts) — keep it when editing the prompt.
+
+## Storm environment and cell trends (chat tools)
+
+Two chat-only tools, built so the model can answer "will these storms
+strengthen?" from data rather than vibes. They live in the `// src/storm.ts`
+block just above `TOOLS`. Neither feeds the dashboard or the discussion packet.
+
+- **`stormEnvironment`** → `get_storm_environment`: model forecast soundings
+  from IEM's BUFKIT API (`api/1/nws/bufkit.json?lat=&lon=&model=&fall=1`;
+  it 422s on any undocumented param), nearest BUFKIT site, native levels.
+  HRRR → RAP by default (HRRR BUFKIT ends at f18); over 15 h it switches to
+  NAM4KM → NAM → GFS. Hourly to 12 h, then 3-hourly, capped at 48 h. The
+  parameters are **computed here**, not taken from BUFKIT's own fields:
+  - Parcels are virtual-temperature corrected, with Bolton LCL and a
+    pseudo-adiabat (RK2, 5 hPa steps).
+  - ML parcel = mean θ and w over the lowest 100 hPa. MU parcel = max θe in
+    the lowest 300 hPa. CIN is null when there's no LFC.
+  - Effective inflow layer: CAPE ≥ 100 J/kg and CIN ≥ −250 J/kg.
+  - Bunkers motion uses a non-pressure-weighted 0–6 km mean, so it differs
+    from MetPy's. SRH is a discrete sum.
+  - Effective STP is 0 when the effective base is elevated. SCP includes its
+    CIN term. SHERBS3/SHERBE follow Sherburn & Parker 2014.
+  - Also: DCAPE, PWAT, freezing level and WBZ, and both lapse rates.
+
+  Validated against MetPy on the same profiles:
+  - SRH: exact match given the same storm motion.
+  - SB CAPE: about 5% above MetPy's, from the virtual-temperature correction.
+  - ML parcel: within 0.01 °C.
+  - PWAT: within 0.5 mm.
+
+  BUFKIT's own `HLCY` drifts from a recomputed SRH. That is the model's field,
+  so don't "fix" the code to match it.
+- **`stormCells`** → `get_storm_cells`: the WSR-88D storm attribute table
+  (SCIT/HDA/MDA/TVS). It comes from IEM's archive CSV
+  (`cgi-bin/request/gis/nexrad_storm_attrs.py`) for the point's own radar
+  (`/points` → `radarStation`, leading K/P/T dropped).
+  - If the CSV comes back empty, it falls back to the all-radar current
+    `geojson/nexrad_attr.geojson`. Cells within 6 mi are deduplicated, keeping
+    the closer radar.
+  - Field conventions: `DRCT` is the "from" direction, speed is in knots,
+    range in km, heights in kft.
+  - Cells are tracked by radar:id. A track breaks on a gap over 15 min or a
+    jump larger than the cell's motion allows.
+  - A cell counts as active only if it appears in the newest scan.
+  - `cellTrend` compares two-scan means about 15 min apart: VIL, max dBZ and
+    its height, echo top, POSH and max hail size, meso rank, TVS. It labels
+    the cell strengthening / weakening / steady / mixed and lists the signals
+    behind the label.
+  - `cellGeometry` gives distance and direction now, plus the closest
+    approach along the cell's motion.
+  - `nearbyConvectiveWarnings` pulls active SVR/TOR warnings with their impact
+    tags. It walks each warning's `references` chain to show how the tags
+    changed (e.g. RADAR INDICATED → OBSERVED). Each warning is matched to the
+    cell its `eventMotionDescription` points at, projected to the scan time.
+  - IEM lags the radar by about 7–9 min. The output states the scan times.
+
+The system prompt routes intensity and setup questions to these tools. It has
+an **Intensity** method: trend first, then the environment the cell is moving
+into at its ETA, then mode and interference, then a verdict with signals and
+a "what would change my mind". It also has a provenance rule: every parameter
+value must come from a tool or product, with source and valid time, and never
+be estimated. Keep both when editing the prompt.
 
 ## Timeouts (the "page just spins" failure mode)
 
